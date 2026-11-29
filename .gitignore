@@ -31,3 +31,8 @@ Thumbs.db
 
 *.log
 uploads/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
