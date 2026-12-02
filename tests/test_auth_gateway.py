@@ -9,10 +9,45 @@ Verifies:
 """
 
 from pathlib import Path
+import re
+from unittest.mock import patch
 import pytest
-from src.auth_gateway import create_auth_app
+from src.auth_gateway import CSRF_COOKIE_NAME, create_auth_app
 from src.database import init_database, create_user
 from src.auth import hash_password
+
+
+def _extract_csrf_token(html_text: str) -> str:
+    match = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_text)
+    assert match is not None, "Expected hidden csrf_token input in HTML form"
+    return match.group(1)
+
+
+def _post_form_with_csrf(
+    client,
+    path: str,
+    data: dict | None = None,
+    *,
+    headers: dict | None = None,
+    base_url: str | None = None,
+    follow_redirects: bool = False,
+):
+    get_kwargs = {"headers": headers}
+    if base_url is not None:
+        get_kwargs["base_url"] = base_url
+    form_page = client.get(path, **get_kwargs)
+    assert form_page.status_code == 200
+    token = _extract_csrf_token(form_page.text)
+    form_data = dict(data or {})
+    form_data["csrf_token"] = token
+    post_kwargs = {
+        "data": form_data,
+        "headers": headers,
+        "follow_redirects": follow_redirects,
+    }
+    if base_url is not None:
+        post_kwargs["base_url"] = base_url
+    return client.post(path, **post_kwargs)
 
 
 @pytest.fixture
@@ -34,7 +69,8 @@ def test_gateway_login_sets_httponly_samesite_cookie(gateway_app):
     """Verify that logging in sets a real HttpOnly, SameSite=Lax cookie with 7-day TTL."""
     client = gateway_app.test_client()
 
-    response = client.post(
+    response = _post_form_with_csrf(
+        client,
         "/login",
         data={"username": "lead_analyst", "password": "AnalystSecretPass123!"},
         follow_redirects=False,
@@ -58,7 +94,8 @@ def test_gateway_invalid_credentials_rejected(gateway_app):
     """Verify that bad credentials return 401 and do NOT set a session cookie."""
     client = gateway_app.test_client()
 
-    response = client.post(
+    response = _post_form_with_csrf(
+        client,
         "/login",
         data={"username": "lead_analyst", "password": "WrongPassword!"},
     )
@@ -68,19 +105,28 @@ def test_gateway_invalid_credentials_rejected(gateway_app):
 
 
 def test_gateway_logout_clears_cookie(gateway_app):
-    """Verify that logging out revokes session and expires the cookie immediately."""
+    """Verify that logging out via CSRF-protected POST revokes session and expires cookies."""
     client = gateway_app.test_client()
 
     # First log in
-    client.post(
+    _post_form_with_csrf(
+        client,
         "/login",
         data={"username": "lead_analyst", "password": "AnalystSecretPass123!"},
     )
+    assert client.get("/api/session").status_code == 200
 
-    # Now log out
-    logout_resp = client.post("/logout", follow_redirects=False)
+    # GET /logout renders confirmation form and MUST NOT revoke session
+    get_logout = client.get("/logout")
+    assert get_logout.status_code == 200
+    assert "Confirm Sign Out" in get_logout.text
+    assert client.get("/api/session").status_code == 200
+
+    # Now log out via POST with CSRF token
+    logout_resp = _post_form_with_csrf(client, "/logout", follow_redirects=False)
     assert logout_resp.status_code == 302
     assert logout_resp.headers["Location"] == "/login"
+    assert client.get("/api/session").status_code == 401
 
     # Set-Cookie must instruct browser to expire the cookie immediately
     cookie_header = logout_resp.headers.get("Set-Cookie", "")
@@ -92,7 +138,8 @@ def test_gateway_registration_flow(gateway_app):
     """Verify registration sets HttpOnly cookie and creates user in database."""
     client = gateway_app.test_client()
 
-    reg_resp = client.post(
+    reg_resp = _post_form_with_csrf(
+        client,
         "/register",
         data={
             "username": "new_recruit",
@@ -237,10 +284,16 @@ def test_gateway_secret_key_configuration(tmp_path: Path, monkeypatch):
 
 
 def test_gateway_logout_cookie_security_attributes(gateway_app):
-    """Verify logout cookie-clearing attributes match secure standards."""
+    """Verify GET /logout is non-mutating and POST /logout sets secure cookie-clearing attributes."""
     client = gateway_app.test_client()
 
-    logout_resp = client.get("/logout")
+    get_resp = client.get("/logout")
+    assert get_resp.status_code == 200
+    assert "session_token=" not in get_resp.headers.get("Set-Cookie", "")
+    assert CSRF_COOKIE_NAME in get_resp.headers.get("Set-Cookie", "")
+
+    logout_resp = _post_form_with_csrf(client, "/logout")
+    assert logout_resp.status_code == 302
     cookie_header = logout_resp.headers.get("Set-Cookie", "")
     assert "session_token=" in cookie_header
     assert "Max-Age=0" in cookie_header or "expires=Thu, 01 Jan 1970" in cookie_header
@@ -248,9 +301,9 @@ def test_gateway_logout_cookie_security_attributes(gateway_app):
     assert "SameSite=Lax" in cookie_header
 
     # Test under HTTPS context
-    https_resp = client.get("/logout", base_url="https://localhost:5000")
-    https_cookie = https_resp.headers.get("Set-Cookie", "")
-    assert "Secure" in https_cookie
+    https_resp = _post_form_with_csrf(client, "/logout", base_url="https://localhost:5000")
+    https_cookies = " ".join(https_resp.headers.getlist("Set-Cookie"))
+    assert "Secure" in https_cookies
 
 
 def test_gateway_cross_domain_login_issues_single_use_auth_code(tmp_path: Path):
@@ -277,7 +330,8 @@ def test_gateway_cross_domain_login_issues_single_use_auth_code(tmp_path: Path):
         "X-Forwarded-Proto": "https",
         "X-Forwarded-Host": "analyzer-gateway.onrender.com",
     }
-    login_resp = client.post(
+    login_resp = _post_form_with_csrf(
+        client,
         "/login",
         data={"username": "cloud_analyst", "password": "AnalystSecretPass123!"},
         headers=proxy_headers,
@@ -351,7 +405,8 @@ def test_gateway_expired_auth_code_and_revoked_session_rejected(tmp_path: Path, 
     current_time = [1000.0]
     monkeypatch.setattr("src.auth_gateway.time.monotonic", lambda: current_time[0])
 
-    resp = client.post(
+    resp = _post_form_with_csrf(
+        client,
         "/login",
         data={"username": "expiry_analyst", "password": "AnalystSecretPass123!"},
         headers={"X-Forwarded-Host": "gw.onrender.com", "X-Forwarded-Proto": "https"},
@@ -368,8 +423,10 @@ def test_gateway_expired_auth_code_and_revoked_session_rejected(tmp_path: Path, 
     )
     assert expired_ex.status_code == 401
 
-    # 2. Session revoked before code exchange must fail exchange
-    resp2 = client.post(
+    # 2. Session revoked before code exchange must fail exchange (use fresh client without active cookie)
+    client2 = app.test_client()
+    resp2 = _post_form_with_csrf(
+        client2,
         "/login",
         data={"username": "expiry_analyst", "password": "AnalystSecretPass123!"},
         headers={"X-Forwarded-Host": "gw.onrender.com", "X-Forwarded-Proto": "https"},
@@ -436,3 +493,198 @@ def test_gateway_health_endpoint(gateway_app):
     resp = gateway_app.test_client().get("/health")
     assert resp.status_code == 200
     assert resp.get_json() == {"status": "ok"}
+
+
+def test_gateway_csrf_blocks_untokenized_and_cross_origin_form_submissions(gateway_app):
+    """Browser form routes enforce CSRF tokens, Same-Origin headers, and non-mutating GET /logout."""
+    client = gateway_app.test_client()
+
+    # 1. Form POSTs without CSRF token must fail closed with 403
+    assert client.post("/login", data={"username": "lead_analyst", "password": "AnalystSecretPass123!"}).status_code == 403
+    assert client.post("/register", data={"username": "u1", "email": "u1@t.io", "password": "ValidPassword123!"}).status_code == 403
+    assert (
+        client.post(
+            "/register-company",
+            data={
+                "company_name": "Org One",
+                "username": "org_owner",
+                "email": "o@org.test",
+                "password": "ValidPassword123!",
+            },
+        ).status_code
+        == 403
+    )
+
+    # 2. Sign in cleanly with CSRF token, then verify GET /logout & untokenized POST /logout cannot revoke
+    ok_login = _post_form_with_csrf(
+        client,
+        "/login",
+        data={"username": "lead_analyst", "password": "AnalystSecretPass123!"},
+    )
+    assert ok_login.status_code == 302
+    assert client.get("/api/session").status_code == 200
+
+    assert client.get("/logout").status_code == 200
+    assert client.get("/api/session").status_code == 200
+
+    assert client.post("/logout", data={}).status_code == 403
+    assert client.get("/api/session").status_code == 200
+
+    # 3. Valid CSRF token paired with cross-site Origin or Sec-Fetch-Site must STILL be blocked
+    logout_page = client.get("/logout")
+    valid_token = _extract_csrf_token(logout_page.text)
+    cross_origin_resp = client.post(
+        "/logout",
+        data={"csrf_token": valid_token},
+        headers={"Origin": "https://attacker.example", "Sec-Fetch-Site": "cross-site"},
+    )
+    assert cross_origin_resp.status_code == 403
+    assert client.get("/api/session").status_code == 200
+
+
+def test_gateway_csrf_protects_api_endpoints_without_breaking_server_calls(tmp_path: Path):
+    """Interactive browser sessions enforce CSRF on /api/* while server-to-server API callers still work."""
+    from src.tenants import register_company_and_owner
+
+    db_file = tmp_path / "csrf_api_test.db"
+    init_database(db_file)
+
+    c1 = register_company_and_owner("Alpha Org", "csrf_admin", "csrf@alpha.test", "StrongPass12345!", db_path=db_file)
+    c2 = register_company_and_owner("Beta Org", "beta_owner", "b@beta.test", "StrongPass12345!", db_path=db_file)
+    h, s = hash_password("MemberPass1234!")
+    target_uid = create_user("member_bob", "bob@alpha.test", h, s, db_path=db_file)
+
+    app = create_auth_app(db_path=db_file, streamlit_url="http://localhost:8501", handoff_secret="handoff-key")
+    app.config["TESTING"] = True
+
+    # A. Browser session (holds sec_csrf_token cookie after /login or /api/csrf-token)
+    browser = app.test_client()
+    assert (
+        _post_form_with_csrf(
+            browser,
+            "/login",
+            data={"username": "csrf_admin", "password": "StrongPass12345!"},
+        ).status_code
+        == 302
+    )
+    csrf_tok = browser.get("/api/csrf-token").get_json()["csrf_token"]
+
+    # Missing X-CSRF-Token header from browser session must fail with 403 across all mutation endpoints
+    assert browser.post("/api/companies/switch", json={"company_id": c1["company_id"]}).status_code == 403
+    assert browser.post(f"/api/companies/{c1['company_id']}/members", json={"username": "member_bob", "role": "analyst"}).status_code == 403
+    assert browser.patch(f"/api/companies/{c1['company_id']}/members/{target_uid}", json={"role": "admin"}).status_code == 403
+    assert browser.delete(f"/api/companies/{c1['company_id']}/members/{target_uid}").status_code == 403
+    assert browser.post("/api/websites", json={"name": "Portal", "domain": "app.alpha.test"}).status_code == 403
+
+    # Form-encoded POSTs to JSON API endpoints are rejected unconditionally
+    assert browser.post("/api/websites", data={"name": "Portal", "domain": "app.alpha.test"}).status_code == 403
+    assert browser.post("/api/websites/1/deactivate", data={}).status_code == 403
+
+    # With matching X-CSRF-Token on same-origin, all mutations succeed
+    csrf_hdrs = {"X-CSRF-Token": csrf_tok, "Origin": "http://localhost", "Sec-Fetch-Site": "same-origin"}
+    assert browser.post(
+        f"/api/companies/{c1['company_id']}/members",
+        json={"username": "member_bob", "role": "analyst"},
+        headers=csrf_hdrs,
+    ).status_code == 201
+    assert browser.patch(
+        f"/api/companies/{c1['company_id']}/members/{target_uid}",
+        json={"role": "admin"},
+        headers=csrf_hdrs,
+    ).status_code == 200
+    site_resp = browser.post(
+        "/api/websites",
+        json={"name": "Portal", "domain": "app.alpha.test"},
+        headers=csrf_hdrs,
+    )
+    assert site_resp.status_code == 201
+    site_id = site_resp.get_json()["website"]["id"]
+
+    assert browser.post(f"/api/websites/{site_id}/deactivate", headers=csrf_hdrs).status_code == 200
+    assert browser.post(f"/api/websites/{site_id}/activate", headers=csrf_hdrs).status_code == 200
+
+    # Key create/rotate/revoke without token fail; with token succeed
+    assert browser.post(f"/api/websites/{site_id}/api-keys", json={"label": "NoCSRF"}).status_code == 403
+    issued = browser.post(f"/api/websites/{site_id}/api-keys", json={"label": "Primary"}, headers=csrf_hdrs)
+    assert issued.status_code == 201
+    assert browser.post(f"/api/websites/{site_id}/api-keys/rotate", headers=csrf_hdrs).status_code == 201
+    rotated_id = browser.get(f"/api/websites/{site_id}/api-keys").get_json()["api_keys"][0]["key_id"]
+    assert browser.post(f"/api/api-keys/{rotated_id}/revoke", headers=csrf_hdrs).status_code == 200
+    assert browser.delete(f"/api/companies/{c1['company_id']}/members/{target_uid}", headers=csrf_hdrs).status_code == 200
+
+    # Cross-origin browser request even WITH valid X-CSRF-Token fails with 403
+    assert browser.post(
+        f"/api/websites/{site_id}/deactivate",
+        headers={"X-CSRF-Token": csrf_tok, "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+    ).status_code == 403
+
+    # B. Legitimate server-to-server callers (Streamlit switch & API-key ingestion) keep working
+    s2s = app.test_client()
+    assert s2s.post("/login", json={"username": "csrf_admin", "password": "StrongPass12345!"}).status_code == 200
+    assert s2s.post("/api/companies/switch", json={"company_id": c1["company_id"]}).status_code == 200
+    # Demo Website / external client using X-API-Key hits /api/events/ingest cleanly
+    raw_api_key = browser.post(f"/api/websites/{site_id}/api-keys", json={"label": "Live"}, headers=csrf_hdrs).get_json()["api_key_record"]["api_key"]
+    ingest_resp = s2s.post(
+        "/api/events/ingest",
+        json={"source_ip": "198.51.100.77", "username": "alice", "event_type": "LOGIN", "status": "SUCCESS"},
+        headers={"X-API-Key": raw_api_key},
+    )
+    assert ingest_resp.status_code == 201
+    assert c2["company_id"] != ingest_resp.get_json()["company_id"]
+
+
+def test_gateway_registration_error_sanitization(gateway_app):
+    """Registration errors must never leak raw SQL/database exception details in HTML or JSON responses."""
+    client = gateway_app.test_client()
+    secret_db_err = RuntimeError("psycopg2 FATAL: relation public.users internal failure idx_users_secret")
+
+    # 1. JSON /register error sanitization
+    with patch("src.auth_gateway.create_user", side_effect=secret_db_err):
+        json_resp = client.post(
+            "/register",
+            json={"username": "safe_u1", "email": "safe1@soc.test", "password": "ValidPassword123!"},
+        )
+        assert json_resp.status_code == 500
+        err_body = json_resp.get_json()["error"]
+        assert "psycopg2" not in err_body
+        assert "public.users" not in err_body
+        assert "Unable to complete account registration" in err_body
+
+    # 2. HTML /register error sanitization
+    with patch("src.auth_gateway.create_user", side_effect=secret_db_err):
+        html_resp = _post_form_with_csrf(
+            client,
+            "/register",
+            data={"username": "safe_u2", "email": "safe2@soc.test", "password": "ValidPassword123!"},
+        )
+        assert html_resp.status_code == 500
+        assert "psycopg2" not in html_resp.text
+        assert "public.users" not in html_resp.text
+        assert "Unable to complete account registration" in html_resp.text
+
+    # 3. Duplicate constraint failure stays sanitized without leaking constraint names
+    s2s_client = gateway_app.test_client()
+    with patch("src.auth_gateway.create_user", side_effect=ValueError("UNIQUE constraint failed: users.email")):
+        dup_resp = s2s_client.post(
+            "/register",
+            json={"username": "safe_u3", "email": "lead@soc.test", "password": "ValidPassword123!"},
+        )
+        assert dup_resp.status_code == 409
+        assert "users.email" not in dup_resp.get_json()["error"]
+        assert "already registered" in dup_resp.get_json()["error"]
+
+    # 4. HTML /register-company error sanitization
+    with patch("src.auth_gateway.register_company_and_owner", side_effect=secret_db_err):
+        comp_html_resp = _post_form_with_csrf(
+            client,
+            "/register-company",
+            data={
+                "company_name": "Sanitize Org",
+                "username": "san_owner",
+                "email": "san@org.test",
+                "password": "ValidPassword123!",
+            },
+        )
+        assert comp_html_resp.status_code == 500
+        assert "psycopg2" not in comp_html_resp.text
+        assert "public.users" not in comp_html_resp.text

@@ -22,14 +22,19 @@ from src.detector import run_all_detections, alerts_to_dataframe
 from src.auth import exchange_authorization_code, revoke_session, validate_session
 from src.database import (
     init_database,
-    get_user_reports,
     save_analysis_report,
-    get_report_details,
-    delete_report,
     get_backend,
-    get_blocked_ips,
-    get_firewall_audit_logs,
 )
+from src.dashboard_views import (
+    handle_company_switcher_sidebar,
+    render_api_keys_view,
+    render_company_management_view,
+    render_firewall_status_view,
+    render_saved_reports_view,
+    render_websites_view,
+    resolve_active_tenant_context,
+)
+from src.tenants import list_company_websites
 
 
 def _get_config_var(name: str, default: Optional[str] = None) -> Optional[str]:
@@ -57,8 +62,11 @@ def _hydrate_env_from_secrets() -> None:
 
 _hydrate_env_from_secrets()
 
+# Optional isolated SQLite test DB override (unused in production/Supabase)
+configured_db_path = _get_config_var("ANALYZER_SQLITE_DB_PATH")
+
 # Initialize database tables / verify backend connection
-init_database()
+init_database(db_path=configured_db_path)
 
 # Page configuration
 st.set_page_config(
@@ -101,33 +109,60 @@ if auth_code:
         st.session_state["session_token"] = exchanged_token
 
 session_token = st.session_state.get("session_token") or st.context.cookies.get("session_token")
-current_user = validate_session(session_token) if session_token else None
+current_user = validate_session(session_token, db_path=configured_db_path) if session_token else None
 if session_token and not current_user:
     # Clear stale or revoked session from server session state
     st.session_state.pop("session_token", None)
+    st.session_state.pop("active_company_id", None)
+    st.session_state.pop("last_issued_api_key", None)
 
-active_backend = get_backend()
+active_backend = get_backend(db_path=configured_db_path)
 backend_badge = "Cloud Supabase (RLS Active)" if active_backend == "supabase" else "Local SQLite (Offline)"
 
 st.sidebar.header("👤 1. Analyst Session")
 st.sidebar.caption(f"Backend: **{backend_badge}**")
 if handoff_error:
     st.sidebar.warning(handoff_error)
+
+active_company = None
+company_memberships = []
+tenant_warning = None
+
 if current_user:
     st.sidebar.success(f"Authenticated as **{current_user['username']}** ({current_user['role']})")
+    company_memberships, active_company, tenant_warning = resolve_active_tenant_context(
+        current_user=current_user,
+        session_token=session_token or "",
+        auth_gateway_url=auth_gateway_url,
+        db_path=configured_db_path,
+    )
+    if tenant_warning:
+        st.sidebar.error(tenant_warning)
+    if active_company:
+        active_company = handle_company_switcher_sidebar(
+            current_user=current_user,
+            session_token=session_token or "",
+            memberships=company_memberships,
+            active_company=active_company,
+            auth_gateway_url=auth_gateway_url,
+            db_path=configured_db_path,
+        )
     out_col1, out_col2 = st.sidebar.columns(2)
     with out_col1:
         if st.button("🚪 Sign Out", use_container_width=True):
             if session_token:
-                revoke_session(session_token)
+                revoke_session(session_token, db_path=configured_db_path)
             st.session_state.pop("session_token", None)
+            st.session_state.pop("active_company_id", None)
+            st.session_state.pop("last_issued_api_key", None)
             st.rerun()
     with out_col2:
         st.markdown(f"[Gateway Logout]({auth_gateway_url}/logout)")
 else:
     st.sidebar.info(
         f"Browsing as **Guest**. [🔑 Sign In via Auth Gateway]({auth_gateway_url}/login) "
-        "to save and access your personal report history."
+        f"or [Register Company]({auth_gateway_url}/register-company) "
+        "to manage websites and access company reports."
     )
 
 st.sidebar.divider()
@@ -135,18 +170,29 @@ st.sidebar.divider()
 # ==========================================
 # Sidebar: Configuration & Data Source
 # ==========================================
-st.sidebar.header("📁 2. Data Source")
+st.sidebar.header("📁 2. Workspace & Data Source")
 
 source_options = ["Use Sample Dataset", "Upload CSV File"]
-if current_user:
-    source_options.extend(["My Saved Reports", "Firewall Status (Read-Only)"])
+if current_user and active_company:
+    source_options.extend(
+        [
+            "Company Saved Reports",
+            "Firewall Status (Read-Only)",
+            "Company Management",
+            "Websites",
+            "API Keys",
+        ]
+    )
 
 data_source_mode = st.sidebar.radio(
-    "Choose Log Source:",
+    "Choose View / Source:",
     options=source_options,
     index=0,
-    help="Select a pre-generated sample scenario, upload your own CSV log file, or view saved reports.",
+    help="Analyze sample/CSV logs or manage your company's websites, API keys, reports, and firewall rules.",
 )
+
+if data_source_mode != "API Keys":
+    st.session_state.pop("last_issued_api_key", None)
 
 sample_options = {
     "Normal Activity (Benign, 0 threats)": "data/sample_normal_traffic.csv",
@@ -157,8 +203,6 @@ sample_options = {
 
 active_file_or_path = None
 active_file_name = ""
-viewing_saved_report = False
-saved_report_data = None
 
 if data_source_mode == "Use Sample Dataset":
     selected_sample = st.sidebar.selectbox("Select Sample Dataset:", list(sample_options.keys()))
@@ -177,20 +221,6 @@ elif data_source_mode == "Upload CSV File":
     if uploaded_file is not None:
         active_file_or_path = uploaded_file
         active_file_name = uploaded_file.name
-elif data_source_mode == "My Saved Reports" and current_user:
-    user_reports = get_user_reports(current_user["id"])
-    if user_reports:
-        report_display_map = {
-            f"Report #{r['id']} - {r['report_title']} ({r['alert_count']} alerts)": r["id"]
-            for r in user_reports
-        }
-        selected_report_label = st.sidebar.selectbox("Select Saved Report:", list(report_display_map.keys()))
-        selected_report_id = report_display_map[selected_report_label]
-        saved_report_data = get_report_details(selected_report_id, requesting_user_id=current_user["id"])
-        viewing_saved_report = True
-        active_file_name = f"Report #{selected_report_id}"
-    else:
-        st.sidebar.warning("You have no saved reports yet. Run an analysis and click 'Save to My Report History'.")
 
 st.sidebar.divider()
 
@@ -221,74 +251,28 @@ st.sidebar.info(
 # Main Dashboard Execution Flow
 # ==========================================
 
-# Path A: Viewing a Saved Historical Report
-if viewing_saved_report and saved_report_data:
-    st.subheader(f"📜 Viewing Saved Report: {saved_report_data['report_title']}")
-    st.caption(f"Source: {saved_report_data['source_type']} | Created at (UTC Epoch): {saved_report_data['created_at']}")
-
-    kpi1, kpi2, kpi3, kpi4 = st.columns(4)
-    kpi1.metric("Total Events", f"{saved_report_data['total_events']:,}")
-    kpi2.metric("Successful Logins", f"{saved_report_data['total_events'] - saved_report_data['failed_events']:,}")
-    kpi3.metric("Failed Logins", f"{saved_report_data['failed_events']:,}")
-    kpi4.metric("Security Alerts", f"{saved_report_data['alert_count']:,}")
-
-    st.divider()
-    st.subheader(f"🚨 Recorded Alerts ({len(saved_report_data['alerts'])} Detected)")
-    if saved_report_data["alerts"]:
-        saved_alerts_df = pd.DataFrame(saved_report_data["alerts"])
-        st.dataframe(saved_alerts_df, use_container_width=True, hide_index=True)
-
-        csv_download = saved_alerts_df.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            label="📥 Export Report Alerts as CSV",
-            data=csv_download,
-            file_name=f"saved_report_{saved_report_data['id']}_alerts.csv",
-            mime="text/csv",
+# Path A: Multi-Tenant Workspace Views (Authenticated & Validated Company Context)
+if current_user and active_company:
+    if data_source_mode == "Company Saved Reports":
+        render_saved_reports_view(current_user, active_company, db_path=configured_db_path)
+        st.stop()
+    if data_source_mode == "Firewall Status (Read-Only)":
+        render_firewall_status_view(current_user, active_company, db_path=configured_db_path)
+        st.stop()
+    if data_source_mode == "Company Management":
+        render_company_management_view(current_user, active_company, db_path=configured_db_path)
+        st.stop()
+    if data_source_mode == "Websites":
+        render_websites_view(current_user, active_company, db_path=configured_db_path)
+        st.stop()
+    if data_source_mode == "API Keys":
+        render_api_keys_view(
+            current_user,
+            active_company,
+            auth_gateway_url=auth_gateway_url,
+            db_path=configured_db_path,
         )
-    else:
-        st.success("No alerts recorded for this report.")
-
-    if st.button("🗑️ Delete This Saved Report", type="secondary"):
-        delete_report(saved_report_data["id"], requesting_user_id=current_user["id"])
-        st.success("Report deleted successfully. Refreshing...")
-        st.rerun()
-
-    st.stop()
-
-# Path B: Viewing Read-Only Firewall Status
-if data_source_mode == "Firewall Status (Read-Only)" and current_user:
-    st.subheader("🛡️ Automated Application Blacklist & Defense Audits (Read-Only)")
-    st.caption(
-        "Application-level IP blacklisting rules and automated defense audit logs. "
-        "(Note: Enforcement is handled at the application gateway level, not OS firewall level)."
-    )
-
-    tab1, tab2 = st.tabs(["🔒 Active Blocked IPs", "📋 Firewall Defense Audit Log"])
-    with tab1:
-        blocked = get_blocked_ips(requesting_user_id=current_user["id"])
-        if blocked:
-            st.metric("Total Active Blocked IPs", len(blocked))
-            blocked_df = pd.DataFrame(blocked)
-            if "blocked_at" in blocked_df.columns:
-                blocked_df["Blocked At (UTC)"] = pd.to_datetime(blocked_df["blocked_at"], unit="s", utc=True).dt.strftime("%Y-%m-%d %H:%M:%S")
-            if "expires_at" in blocked_df.columns:
-                blocked_df["Expires At (UTC)"] = pd.to_datetime(blocked_df["expires_at"], unit="s", utc=True).dt.strftime("%Y-%m-%d %H:%M:%S")
-            st.dataframe(blocked_df, use_container_width=True, hide_index=True)
-        else:
-            st.info("No IP addresses are currently blocked.")
-
-    with tab2:
-        audits = get_firewall_audit_logs(requesting_user_id=current_user["id"])
-        if audits:
-            st.metric("Total Automated Defense Actions", len(audits))
-            audits_df = pd.DataFrame(audits)
-            if "executed_at" in audits_df.columns:
-                audits_df["Executed At (UTC)"] = pd.to_datetime(audits_df["executed_at"], unit="s", utc=True).dt.strftime("%Y-%m-%d %H:%M:%S")
-            st.dataframe(audits_df, use_container_width=True, hide_index=True)
-        else:
-            st.info("No firewall audit actions recorded yet.")
-
-    st.stop()
+        st.stop()
 
 # Path C: Analyzing Live Input (File or Sample Dataset)
 if active_file_or_path is None:
@@ -350,21 +334,36 @@ alerts = run_all_detections(
 )
 alerts_df = alerts_to_dataframe(alerts)
 
-# Save to Report History (Available for Authenticated Users)
-if current_user:
-    save_col1, save_col2 = st.columns([3, 1])
+# Save to Report History (Scoped strictly to authenticated user & active company)
+if current_user and active_company:
+    company_sites = list_company_websites(
+        company_id=int(active_company["company_id"]),
+        requesting_user_id=int(current_user["id"]),
+        db_path=configured_db_path,
+    )
+    site_attach_options: dict[str, Optional[int]] = {"None (Company-Wide CSV / Upload)": None}
+    for s in company_sites:
+        site_attach_options[f"{s['name']} ({s['domain']})"] = int(s["id"])
+
+    save_col1, save_col2, save_col3 = st.columns([2, 2, 1])
     with save_col1:
         report_title_input = st.text_input(
             "Report Title for History:",
             value=f"Analysis of {active_file_name}",
-            help="Give this report a recognizable name to store in your private SQLite account.",
+            help="Give this report a recognizable name to store under your active company workspace.",
         )
     with save_col2:
+        selected_attach_label = st.selectbox(
+            "Associate with Website (Optional):",
+            options=list(site_attach_options.keys()),
+            key="save_report_website_select",
+        )
+    with save_col3:
         st.write("")
         st.write("")
-        if st.button("💾 Save to My Report History", type="primary"):
+        if st.button("💾 Save to Company History", type="primary"):
             new_rep_id = save_analysis_report(
-                user_id=current_user["id"],
+                user_id=int(current_user["id"]),
                 report_title=report_title_input,
                 source_type=data_source_mode,
                 total_events=total_events,
@@ -372,8 +371,11 @@ if current_user:
                 alert_count=len(alerts),
                 logs_df=cleaned_df,
                 alerts_df=alerts_df,
+                db_path=configured_db_path,
+                company_id=int(active_company["company_id"]),
+                website_id=site_attach_options[selected_attach_label],
             )
-            st.success(f"Report #{new_rep_id} saved to your account!")
+            st.success(f"Report #{new_rep_id} saved to {active_company['name']}!")
 
 # Step 4: Display Alerts Section
 st.subheader(f"🚨 Security Alerts ({len(alerts)} Detected)")

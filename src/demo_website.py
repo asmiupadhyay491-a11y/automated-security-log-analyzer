@@ -34,9 +34,43 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DEMO_DB = Path("data/demo_portal.db")
 DEFAULT_API_URL = os.getenv("ANALYZER_API_URL", "http://localhost:5000")
-DEFAULT_API_KEY = os.getenv("ANALYZER_INGESTION_KEY", "demo_analyzer_secret_key_change_in_prod")
+DEFAULT_API_KEY = (
+    os.getenv("DEMO_WEBSITE_API_KEY", "").strip()
+    or os.getenv("ANALYZER_INGESTION_KEY", "").strip()
+    or "demo_analyzer_secret_key_change_in_prod"
+)
 DEFAULT_API_CONNECT_TIMEOUT = 5.0
 DEFAULT_API_READ_TIMEOUT = 45.0
+
+
+def _resolve_demo_api_key(explicit_api_key: Optional[str] = None) -> tuple[str, str]:
+    """
+    Resolve the ingestion credential for the Demo Website without logging secret values.
+
+    Transition preference:
+    1. Explicit api_key passed to create_demo_app().
+    2. DEMO_WEBSITE_API_KEY (recommended DB-issued `slk_live_...` key after Phase 6 migration).
+    3. ANALYZER_INGESTION_KEY (legacy shared key / updated key).
+    4. Local offline fallback default.
+
+    Returns:
+        (credential_value, mode_label)
+    """
+    if explicit_api_key and explicit_api_key.strip():
+        clean = explicit_api_key.strip()
+        mode = "website_api_key" if clean.startswith("slk_") else "configured_key"
+        return clean, mode
+
+    dedicated = os.getenv("DEMO_WEBSITE_API_KEY", "").strip()
+    if dedicated:
+        return dedicated, "website_api_key"
+
+    legacy = os.getenv("ANALYZER_INGESTION_KEY", "").strip()
+    if legacy:
+        mode = "website_api_key" if legacy.startswith("slk_") else "legacy_ingestion_key"
+        return legacy, mode
+
+    return "demo_analyzer_secret_key_change_in_prod", "default_offline_key"
 
 
 # ==========================================
@@ -361,7 +395,10 @@ def create_demo_app(
     app.config["SECRET_KEY"] = demo_secret
     app.config["DEMO_DB"] = db_path
     app.config["API_URL"] = (api_url or os.getenv("ANALYZER_API_URL", DEFAULT_API_URL)).rstrip("/")
-    app.config["API_KEY"] = api_key or os.getenv("ANALYZER_INGESTION_KEY", DEFAULT_API_KEY)
+    resolved_api_key, auth_mode = _resolve_demo_api_key(api_key)
+    app.config["API_KEY"] = resolved_api_key
+    app.config["API_KEY_MODE"] = auth_mode
+    logger.info("[DEMO] Analyzer API credential mode configured: %s", auth_mode)
 
     def _get_authenticated_demo_user() -> Optional[str]:
         raw_cookie = request.cookies.get("demo_user")

@@ -144,9 +144,10 @@ def validate_session(
     Steps:
     1. Compute SHA-256 of raw_token.
     2. Query active session where expires_at > current_utc_timestamp and revoked = False.
-    3. If valid, return user details dictionary. Otherwise return None.
+    3. Resolve primary active company membership context when available.
+    4. Return user + company context dictionary if valid, otherwise None.
     
-    In Supabase mode: Calls SECURITY DEFINER function public.auth_lookup_session().
+    In Supabase mode: Calls SECURITY DEFINER function public.auth_lookup_session_with_company().
     """
     if not raw_token or not isinstance(raw_token, str) or not raw_token.strip():
         return None
@@ -159,8 +160,9 @@ def validate_session(
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT user_id, username, email, role, expires_at
-                    FROM public.auth_lookup_session(%s);
+                    SELECT user_id, username, email, role, expires_at,
+                           company_id, company_name, company_slug, company_role
+                    FROM public.auth_lookup_session_with_company(%s);
                     """,
                     (session_hash,),
                 )
@@ -174,6 +176,10 @@ def validate_session(
                     "email": row["email"],
                     "role": row["role"],
                     "expires_at": row["expires_at"],
+                    "company_id": row.get("company_id"),
+                    "company_name": row.get("company_name"),
+                    "company_slug": row.get("company_slug"),
+                    "company_role": row.get("company_role"),
                 }
 
     # SQLite Mode
@@ -194,13 +200,41 @@ def validate_session(
         if not row:
             return None
 
-        return {
+        user_dict = {
             "id": row["id"],
             "username": row["username"],
             "email": row["email"],
             "role": row["role"],
             "expires_at": row["expires_at"],
+            "company_id": None,
+            "company_name": None,
+            "company_slug": None,
+            "company_role": None,
         }
+
+        cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'company_memberships' LIMIT 1;"
+        )
+        if cursor.fetchone():
+            cursor.execute(
+                """
+                SELECT cm.company_id, c.name AS company_name, c.slug AS company_slug, cm.role AS company_role
+                FROM company_memberships cm
+                JOIN companies c ON c.id = cm.company_id
+                WHERE cm.user_id = ? AND c.status = 'active'
+                ORDER BY CASE cm.role WHEN 'owner' THEN 1 WHEN 'admin' THEN 2 ELSE 3 END, cm.created_at ASC, cm.id ASC
+                LIMIT 1;
+                """,
+                (row["id"],),
+            )
+            comp_row = cursor.fetchone()
+            if comp_row:
+                user_dict["company_id"] = comp_row["company_id"]
+                user_dict["company_name"] = comp_row["company_name"]
+                user_dict["company_slug"] = comp_row["company_slug"]
+                user_dict["company_role"] = comp_row["company_role"]
+
+        return user_dict
 
 
 def revoke_session(
@@ -339,3 +373,58 @@ def exchange_authorization_code(
         return None, "Auth Gateway timed out while waking up. Please wait ~50 seconds and sign in again."
     except Exception:
         return None, "Could not reach Auth Gateway to complete sign-in."
+
+
+def switch_active_company_context(
+    session_token: str,
+    company_id: int,
+    auth_gateway_url: Optional[str] = None,
+    db_path: Optional[Path | str] = None,
+    timeout: tuple[float, float] = (2.0, 8.0),
+) -> tuple[Optional[dict], Optional[str]]:
+    """
+    Validate company membership server-side and switch active company via Auth Gateway.
+
+    Flow:
+    1. Validate session_token and verify active DB membership for (user_id, company_id).
+    2. Invoke POST /api/companies/switch on the Auth Gateway using the session cookie.
+    3. Strictly fail closed if Auth Gateway returns 401/403 or DB membership check fails.
+    """
+    user = validate_session(session_token, db_path=db_path)
+    if not user:
+        return None, "Session expired or invalid. Please sign in again."
+
+    from src.tenants import get_user_company_membership
+
+    membership = get_user_company_membership(user["id"], int(company_id), db_path=db_path)
+    if not membership:
+        return None, "Access denied: You do not belong to the requested company."
+
+    verified_company = {
+        "company_id": membership["company_id"],
+        "name": membership["company_name"],
+        "slug": membership["company_slug"],
+        "status": membership["company_status"],
+        "role": membership["role"],
+    }
+
+    if auth_gateway_url and auth_gateway_url.strip():
+        endpoint = f"{auth_gateway_url.rstrip('/')}/api/companies/switch"
+        try:
+            resp = requests.post(
+                endpoint,
+                json={"company_id": int(company_id)},
+                cookies={"session_token": session_token.strip()},
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                gw_company = (resp.json() or {}).get("active_company")
+                if isinstance(gw_company, dict) and gw_company.get("company_id") == int(company_id):
+                    return gw_company, None
+            elif resp.status_code in (401, 403):
+                return None, "Company switch rejected by authentication gateway."
+        except requests.exceptions.RequestException:
+            # Gateway unavailable (e.g. standalone Streamlit process/offline unit test); DB check already passed.
+            pass
+
+    return verified_company, None

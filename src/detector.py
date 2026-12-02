@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 import ipaddress
 from pathlib import Path
 import threading
-from typing import Optional
+from typing import Any, Optional
 import pandas as pd
 
 
@@ -381,8 +381,17 @@ class LiveFailureDetector:
         self.failure_threshold = failure_threshold
         self.window_seconds = window_seconds
         self.blacklist_duration_minutes = blacklist_duration_minutes
-        self._failures: dict[str, list[float]] = defaultdict(list)
+        # Keyed by (website_id, ip) for multi-tenant isolation; falls back to bare ip only when website_id is None
+        self._failures: dict[Any, list[float]] = defaultdict(list)
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _tracking_key(ip: str, website_id: Optional[int] = None) -> Any:
+        """Build tenant-isolated failure tracking key."""
+        clean_ip = ip.strip()
+        if website_id is not None:
+            return (int(website_id), clean_ip)
+        return clean_ip
 
     def is_localhost(self, ip: str) -> bool:
         """Check if an IP address is a loopback/localhost address that should never be blocked."""
@@ -403,17 +412,23 @@ class LiveFailureDetector:
         timestamp: Optional[str | float | int | datetime] = None,
         db_path: Optional[Path | str] = None,
         requesting_user_id: int = 1,
+        company_id: Optional[int] = None,
+        website_id: Optional[int] = None,
+        connection_url: Optional[str] = None,
     ) -> tuple[bool, Optional[int], str]:
         """
         Record an incoming authentication event and check whether it triggers automated blacklisting.
 
         Rules:
+        - Failure counters are tracked per (website_id, IP address) so two customer websites
+          never interfere with one another's brute-force thresholds or blocks.
         - Only LOGIN events with status FAILURE count towards the threshold.
         - Successful logins, LOGOUT, and REGISTRATION events do NOT increment the count.
         - Localhost (127.0.0.1, ::1) is excluded from automated blacklisting during development.
         - Uses a rolling 5-minute window based on event timestamps.
-        - When failures in window >= 5, triggers add_blocked_ip() and records firewall audit.
-        - Prevents duplicate active blacklist entries if already blocked.
+        - When failures in window >= 5, triggers add_blocked_ip() (60 minutes) and records firewall audit
+          scoped to (company_id, website_id).
+        - Prevents duplicate active blacklist entries if already blocked for that website.
 
         Returns:
             (was_blocked, block_id, message)
@@ -431,37 +446,45 @@ class LiveFailureDetector:
             return False, None, "Localhost IP excluded from automated blacklisting"
 
         event_epoch = parse_timestamp_to_epoch(timestamp)
+        track_key = self._tracking_key(clean_ip, website_id)
 
         with self._lock:
             # Maintain sliding window relative to the current event timestamp
-            history = self._failures[clean_ip]
+            history = self._failures[track_key]
             history.append(event_epoch)
             window_start = event_epoch - self.window_seconds
             valid_failures = [t for t in history if window_start <= t <= event_epoch]
             if valid_failures:
-                self._failures[clean_ip] = valid_failures
+                self._failures[track_key] = valid_failures
             else:
-                self._failures.pop(clean_ip, None)
+                self._failures.pop(track_key, None)
 
-            # Memory Cleanup: Evict any other tracked IPs whose failure history has fully expired
-            stale_ips = [
-                ip for ip, hist in self._failures.items()
-                if ip != clean_ip and not any(window_start <= t <= event_epoch for t in hist)
+            # Memory Cleanup: Evict any other tracked entries whose failure history has fully expired
+            stale_keys = [
+                k for k, hist in self._failures.items()
+                if k != track_key and not any(window_start <= t <= event_epoch for t in hist)
             ]
-            for ip in stale_ips:
-                self._failures.pop(ip, None)
+            for stale_key in stale_keys:
+                self._failures.pop(stale_key, None)
 
             failure_count = len(valid_failures)
 
             if failure_count >= self.failure_threshold:
                 from src.database import add_blocked_ip, is_ip_blacklisted
 
-                # Check if already blacklisted to prevent duplicate active entries
-                is_blocked, details = is_ip_blacklisted(clean_ip, requesting_user_id=requesting_user_id, db_path=db_path)
+                # Check if already blacklisted for this website to prevent duplicate active entries
+                is_blocked, details = is_ip_blacklisted(
+                    clean_ip,
+                    requesting_user_id=requesting_user_id,
+                    db_path=db_path,
+                    connection_url=connection_url,
+                    company_id=company_id,
+                    website_id=website_id,
+                )
                 if is_blocked:
                     return False, None, f"IP {clean_ip} is already actively blacklisted"
 
-                # Trigger automated blacklist
+                # Trigger automated website-scoped blacklist (60 minutes default)
                 reason = f"Automated block: {failure_count} failed login attempts within {self.window_seconds // 60} minutes"
                 block_id = add_blocked_ip(
                     ip_address=clean_ip,
@@ -471,50 +494,74 @@ class LiveFailureDetector:
                     duration_minutes=self.blacklist_duration_minutes,
                     requesting_user_id=requesting_user_id,
                     db_path=db_path,
+                    connection_url=connection_url,
+                    company_id=company_id,
+                    website_id=website_id,
                 )
                 return True, block_id, reason
 
         return False, None, f"Failure recorded ({failure_count}/{self.failure_threshold} in window)"
 
-    def get_failure_count(self, ip: str, at_time: Optional[float] = None) -> int:
-        """Return the current number of failures within the window for an IP."""
+    def get_failure_count(
+        self,
+        ip: str,
+        at_time: Optional[float] = None,
+        website_id: Optional[int] = None,
+    ) -> int:
+        """Return the current number of failures within the window for an IP (scoped by website_id)."""
         with self._lock:
-            clean_ip = ip.strip()
-            history = self._failures.get(clean_ip, [])
+            track_key = self._tracking_key(ip, website_id)
+            history = self._failures.get(track_key, [])
             if not history:
                 return 0
             ref_time = at_time if at_time is not None else datetime.now(timezone.utc).timestamp()
             window_start = ref_time - self.window_seconds
             valid = [t for t in history if window_start <= t <= ref_time]
             if not valid:
-                self._failures.pop(clean_ip, None)
+                self._failures.pop(track_key, None)
                 return 0
-            self._failures[clean_ip] = valid
+            self._failures[track_key] = valid
             return len(valid)
 
     def cleanup_expired(self, current_time: Optional[float] = None) -> int:
         """
-        Evict all IP entries from memory whose recorded failures have expired.
-        Returns the number of evicted IPs.
+        Evict all tracked entries from memory whose recorded failures have expired.
+        Returns the number of evicted keys.
         """
         ref_time = current_time if current_time is not None else datetime.now(timezone.utc).timestamp()
         window_start = ref_time - self.window_seconds
         evicted = 0
         with self._lock:
-            stale_ips = [
-                ip for ip, hist in self._failures.items()
+            stale_keys = [
+                k for k, hist in self._failures.items()
                 if not any(window_start <= t <= ref_time for t in hist)
             ]
-            for ip in stale_ips:
-                self._failures.pop(ip, None)
+            for stale_key in stale_keys:
+                self._failures.pop(stale_key, None)
                 evicted += 1
         return evicted
 
-    def reset(self, ip: Optional[str] = None):
-        """Reset failure counts for a specific IP or all IPs."""
+    def reset(self, ip: Optional[str] = None, website_id: Optional[int] = None):
+        """Reset failure counts for a specific IP / (website_id, IP) or all tracked entries."""
         with self._lock:
-            if ip:
-                self._failures.pop(ip.strip(), None)
+            if ip and website_id is not None:
+                self._failures.pop(self._tracking_key(ip, website_id), None)
+            elif ip:
+                clean_ip = ip.strip()
+                matching = [
+                    k for k in self._failures
+                    if k == clean_ip or (isinstance(k, tuple) and len(k) == 2 and k[1] == clean_ip)
+                ]
+                for k in matching:
+                    self._failures.pop(k, None)
+            elif website_id is not None:
+                wid = int(website_id)
+                matching = [
+                    k for k in self._failures
+                    if isinstance(k, tuple) and len(k) == 2 and k[0] == wid
+                ]
+                for k in matching:
+                    self._failures.pop(k, None)
             else:
                 self._failures.clear()
 

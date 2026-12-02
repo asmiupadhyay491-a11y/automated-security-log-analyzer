@@ -1,15 +1,17 @@
 """
-ingestion_api.py - Secure Live Authentication Event Ingestion & Blacklist API.
+ingestion_api.py - Multi-Tenant Live Authentication Event Ingestion & Blacklist API.
 
-Provides endpoints for external websites (e.g., Demo Login Portal) to:
-1. Ingest real-time authentication events (SUCCESS / FAILURE) securely.
-2. Check application-level IP blacklist before processing logins.
+Provides endpoints for external customer websites (and the Demo Login Portal) to:
+1. Ingest real-time authentication events (SUCCESS / FAILURE) isolated per website & company.
+2. Check application-level IP blacklist scoped to the authenticated website.
 
 Security Controls:
-- Requires server-to-server API secret via 'X-API-Key' header (verified with timing-safe compare_digest).
-- Strictly validates event payloads (IP address syntax, status enums, username sanitization).
-- Prevents arbitrary data injection.
-- Reuses existing raw_logs and blocked_ips tables in Supabase and SQLite.
+- Authenticates incoming X-API-Key (or Bearer token) against SHA-256 hashes in website_api_keys.
+- Resolves company_id, website_id, and owner_user_id strictly server-side from the credential;
+  any client-supplied company_id, website_id, or user_id is ignored.
+- Rejects invalid, revoked, inactive, disabled-website, or suspended-company credentials cleanly.
+- Keys failure detection and blacklist state by (website_id, ip_address).
+- Returns generic sanitized error messages on failures without leaking internal details.
 """
 
 from datetime import datetime, timezone
@@ -18,18 +20,20 @@ import logging
 import os
 from pathlib import Path
 import secrets
-from typing import Optional
+from typing import Any, Optional
 from flask import Blueprint, jsonify, request
 from dotenv import load_dotenv
 
 from src.database import (
-    DEFAULT_DB_PATH,
-    get_backend,
     is_ip_blacklisted,
     record_auth_event,
     sanitize_db_error,
 )
 from src.detector import LiveFailureDetector
+from src.tenants import (
+    authenticate_website_api_key,
+    resolve_demo_website_context,
+)
 
 load_dotenv()
 
@@ -43,30 +47,60 @@ ingestion_bp.failure_detector = global_failure_detector
 
 
 def _get_configured_api_key() -> str:
-    """Retrieve the configured server-side ingestion API key."""
+    """Retrieve the configured legacy demo portal ingestion key."""
     load_dotenv()
     return os.getenv("ANALYZER_INGESTION_KEY", DEFAULT_INGESTION_KEY)
 
 
-def require_api_key():
-    """Verify that the request provides a valid server-side API key."""
+def _extract_provided_api_key() -> str:
+    """Extract raw API key from X-API-Key or Authorization Bearer header."""
     provided_key = request.headers.get("X-API-Key", "").strip()
     if not provided_key:
         auth_header = request.headers.get("Authorization", "").strip()
         if auth_header.startswith("Bearer "):
             provided_key = auth_header[7:].strip()
+    return provided_key
 
-    expected_key = _get_configured_api_key()
-    if not provided_key or not secrets.compare_digest(provided_key, expected_key):
-        return False
-    return True
+
+def _resolve_db_path() -> Optional[Path | str]:
+    """Resolve optional test SQLite db_path bound to request or blueprint."""
+    db_path = getattr(request, "_test_db_path", None)
+    if db_path is None:
+        db_path = getattr(ingestion_bp, "_db_path", None)
+    return db_path
+
+
+def authenticate_ingestion_request(db_path: Optional[Path | str] = None) -> Optional[dict[str, Any]]:
+    """
+    Authenticate incoming API key and resolve server-side tenant scope.
+
+    Resolution order:
+    1. Look up SHA-256(provided_key) in active website_api_keys joined with active website/company.
+    2. If no per-website key matched and legacy demo key compatibility is enabled
+       (ALLOW_LEGACY_INGESTION_KEY != 'false'), verify ANALYZER_INGESTION_KEY via timing-safe
+       compare_digest and resolve the seeded Demo Portal website from DB.
+    """
+    provided_key = _extract_provided_api_key()
+    if not provided_key:
+        return None
+
+    tenant = authenticate_website_api_key(provided_key, db_path=db_path)
+    if tenant:
+        return tenant
+
+    allow_legacy = os.getenv("ALLOW_LEGACY_INGESTION_KEY", "true").lower().strip() != "false"
+    expected_legacy_key = _get_configured_api_key()
+    if allow_legacy and expected_legacy_key and secrets.compare_digest(provided_key, expected_legacy_key):
+        return resolve_demo_website_context(db_path=db_path)
+
+    return None
 
 
 @ingestion_bp.route("/api/events/ingest", methods=["POST"])
 def ingest_event():
     """
-    Ingest a single live authentication event from the Demo Website.
-    
+    Ingest a single live authentication event from a registered website.
+
     Expected JSON Payload:
     {
         "timestamp": "2026-11-20 14:00:00",  (optional, defaults to current UTC)
@@ -77,7 +111,14 @@ def ingest_event():
         "metadata": {}                        (optional)
     }
     """
-    if not require_api_key():
+    db_path = _resolve_db_path()
+    try:
+        tenant = authenticate_ingestion_request(db_path=db_path)
+    except Exception as e:
+        logger.error("[Ingestion API] Authentication lookup error: %s", sanitize_db_error(e))
+        return jsonify({"error": "auth_error", "message": "Unable to verify API credentials."}), 500
+
+    if not tenant:
         return jsonify({"error": "unauthorized", "message": "Invalid or missing X-API-Key"}), 401
 
     data = request.get_json(silent=True)
@@ -115,11 +156,10 @@ def ingest_event():
     if not raw_ts:
         raw_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
-    # Determine database target path if in test mode
-    db_path = getattr(request, "_test_db_path", None)
-    if db_path is None:
-        app_db = getattr(ingestion_bp, "_db_path", None)
-        db_path = app_db
+    # Tenant scope comes strictly from authenticated key (never from request payload)
+    company_id = int(tenant["company_id"])
+    website_id = int(tenant["website_id"])
+    owner_user_id = int(tenant["owner_user_id"])
 
     try:
         event_id = record_auth_event(
@@ -128,10 +168,13 @@ def ingest_event():
             username=raw_username,
             event_type=raw_event,
             status=raw_status,
+            user_id=owner_user_id,
             db_path=db_path,
+            company_id=company_id,
+            website_id=website_id,
         )
 
-        # Phase 5: Automated IP Failure Detection & Blacklisting
+        # Automated per-website IP failure detection & 60-minute blacklisting
         detector = getattr(ingestion_bp, "failure_detector", global_failure_detector)
         was_blocked, block_id, block_msg = detector.record_and_evaluate(
             source_ip=raw_ip,
@@ -139,12 +182,17 @@ def ingest_event():
             status=raw_status,
             timestamp=raw_ts,
             db_path=db_path,
+            requesting_user_id=owner_user_id,
+            company_id=company_id,
+            website_id=website_id,
         )
 
         return jsonify(
             {
                 "status": "accepted",
                 "event_id": event_id,
+                "company_id": company_id,
+                "website_id": website_id,
                 "timestamp": raw_ts,
                 "source_ip": raw_ip,
                 "username": raw_username,
@@ -155,19 +203,26 @@ def ingest_event():
         ), 201
     except Exception as e:
         sanitized = sanitize_db_error(e)
-        logger.error(f"[Ingestion API] Storage failure: {sanitized}")
+        logger.error("[Ingestion API] Storage failure: %s", sanitized)
         return jsonify({"error": "storage_error", "message": "Failed to persist authentication event."}), 500
 
 
 @ingestion_bp.route("/api/blacklist/check", methods=["GET"])
 def check_blacklist():
     """
-    Check whether an IP address is actively blacklisted in blocked_ips.
-    
+    Check whether an IP address is actively blacklisted for the authenticated website.
+
     Query Params:
         ip: The client IP to check (e.g., ?ip=198.51.100.45)
     """
-    if not require_api_key():
+    db_path = _resolve_db_path()
+    try:
+        tenant = authenticate_ingestion_request(db_path=db_path)
+    except Exception as e:
+        logger.error("[Ingestion API] Authentication lookup error: %s", sanitize_db_error(e))
+        return jsonify({"error": "auth_error", "message": "Unable to verify API credentials."}), 500
+
+    if not tenant:
         return jsonify({"error": "unauthorized", "message": "Invalid or missing X-API-Key"}), 401
 
     raw_ip = request.args.get("ip", "").strip()
@@ -179,15 +234,27 @@ def check_blacklist():
     except ValueError:
         return jsonify({"error": "validation_error", "message": f"Invalid IP address format: '{raw_ip}'"}), 400
 
-    db_path = getattr(request, "_test_db_path", None)
-    if db_path is None:
-        db_path = getattr(ingestion_bp, "_db_path", None)
+    company_id = int(tenant["company_id"])
+    website_id = int(tenant["website_id"])
+    owner_user_id = int(tenant["owner_user_id"])
 
-    is_blocked, details = is_ip_blacklisted(raw_ip, db_path=db_path)
-    return jsonify(
-        {
-            "ip": raw_ip,
-            "blocked": is_blocked,
-            "details": details,
-        }
-    ), 200
+    try:
+        is_blocked, details = is_ip_blacklisted(
+            raw_ip,
+            requesting_user_id=owner_user_id,
+            db_path=db_path,
+            company_id=company_id,
+            website_id=website_id,
+        )
+        return jsonify(
+            {
+                "ip": raw_ip,
+                "company_id": company_id,
+                "website_id": website_id,
+                "blocked": is_blocked,
+                "details": details,
+            }
+        ), 200
+    except Exception as e:
+        logger.error("[Ingestion API] Blacklist check failure: %s", sanitize_db_error(e))
+        return jsonify({"error": "storage_error", "message": "Failed to query blacklist status."}), 500
