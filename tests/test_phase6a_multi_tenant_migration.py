@@ -278,6 +278,55 @@ def test_pg_migration_consistent_website_domain_validation():
     assert "public.website_validate_domain(p_domain)" in update_match.group(1)
 
 
+def test_pg_migration_post_check_uses_pg_proconfig_empty_search_path_format():
+    """Verify Section 8 function-count check uses PostgreSQL's proconfig format search_path="" and lists all 23 functions."""
+    sql = _read_phase6_sql()
+
+    assert "'search_path=\"\"' = ANY (p.proconfig)" in sql
+    assert "'search_path=' = ANY (p.proconfig)" not in sql
+
+    assert "IF v_func_cnt != 23 THEN" in sql
+    fn_block_match = re.search(
+        r"INTO v_func_cnt\s+FROM pg_catalog\.pg_proc p.*?WHERE n\.nspname = 'public'\s+AND p\.proname IN \((.*?)\)\s+AND 'search_path=\"\"' = ANY \(p\.proconfig\)\s+AND \((.*?)\);",
+        sql,
+        flags=re.DOTALL,
+    )
+    assert fn_block_match is not None
+
+    checked_names = set(re.findall(r"'([a-zA-Z0-9_]+)'", fn_block_match.group(1)))
+    expected_23 = {
+        "current_app_company_id",
+        "current_app_website_id",
+        "current_user_is_company_member",
+        "current_user_can_modify_report",
+        "website_validate_domain",
+        "auth_register_user",
+        "auth_register_company_and_user",
+        "auth_lookup_session_with_company",
+        "website_create",
+        "website_update",
+        "website_issue_api_key",
+        "website_rotate_api_key",
+        "website_revoke_api_key",
+        "website_list_api_keys",
+        "api_authenticate_website_key",
+        "api_resolve_demo_website",
+        "company_list_for_current_user",
+        "company_list_members",
+        "company_add_member",
+        "company_update_member_role",
+        "company_remove_member",
+        "firewall_add_blocked_ip",
+        "firewall_record_audit",
+    }
+    assert checked_names == expected_23
+    assert len(checked_names) == 23
+
+    ownership_clause = fn_block_match.group(2)
+    assert "p.proname IN ('firewall_add_blocked_ip', 'firewall_record_audit') AND r.rolname = 'sec_data_owner'" in ownership_clause
+    assert "p.proname NOT IN ('firewall_add_blocked_ip', 'firewall_record_audit') AND r.rolname = 'sec_auth_owner'" in ownership_clause
+
+
 # ==========================================
 # SQLite Schema, Constraints & Backfill Tests
 # ==========================================

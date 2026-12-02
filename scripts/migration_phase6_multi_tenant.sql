@@ -2189,7 +2189,7 @@ BEGIN
           'company_update_member_role', 'company_remove_member',
           'firewall_add_blocked_ip', 'firewall_record_audit'
       )
-      AND 'search_path=' = ANY (p.proconfig)
+      AND 'search_path=""' = ANY (p.proconfig)
       AND (
           (p.proname IN ('firewall_add_blocked_ip', 'firewall_record_audit') AND r.rolname = 'sec_data_owner')
           OR (p.proname NOT IN ('firewall_add_blocked_ip', 'firewall_record_audit') AND r.rolname = 'sec_auth_owner')
