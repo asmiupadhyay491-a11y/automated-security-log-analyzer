@@ -102,9 +102,10 @@ END $$;
 
 -- =========================================================================
 -- 2. TEMPORARY PRIVILEGE ELEVATION FOR MIGRATION & OWNERSHIP ASSIGNMENT
--- Granted strictly inside this transaction and revoked before COMMIT.
+-- Granted strictly inside this transaction (GRANTED BY CURRENT_USER) and
+-- revoked before COMMIT without altering pre-existing supabase_admin grants.
 -- =========================================================================
-GRANT sec_auth_owner, sec_data_owner TO postgres WITH INHERIT TRUE, SET TRUE;
+GRANT sec_auth_owner, sec_data_owner TO postgres WITH INHERIT TRUE, SET TRUE GRANTED BY CURRENT_USER;
 GRANT USAGE, CREATE ON SCHEMA public TO postgres, sec_auth_owner, sec_data_owner;
 
 -- =========================================================================
@@ -2111,7 +2112,9 @@ CREATE POLICY firewall_audit_tenant_view ON public.firewall_audit_log
 -- 8. REVOKE TEMPORARY SETUP PRIVILEGES & POST-MIGRATION ASSERTIONS
 -- =========================================================================
 REVOKE CREATE ON SCHEMA public FROM sec_auth_owner, sec_data_owner, postgres;
-REVOKE sec_auth_owner, sec_data_owner FROM postgres;
+-- Revoke only temporary memberships granted by this migration; preserve
+-- pre-existing Supabase administrative grants from supabase_admin.
+REVOKE sec_auth_owner, sec_data_owner FROM postgres GRANTED BY CURRENT_USER;
 
 DO $$
 DECLARE
@@ -2208,13 +2211,18 @@ BEGIN
         RAISE EXCEPTION 'Security check failed: sec_app_user must not have direct access to public.website_api_keys';
     END IF;
 
+    -- Verify no temporary migration-created owner memberships remain for postgres.
+    -- Pre-existing Supabase administrative memberships granted by supabase_admin
+    -- are separate pg_auth_members rows and must remain untouched.
     IF EXISTS (
         SELECT 1
         FROM pg_catalog.pg_auth_members am
         JOIN pg_catalog.pg_roles role_parent ON role_parent.oid = am.roleid
         JOIN pg_catalog.pg_roles role_member ON role_member.oid = am.member
+        JOIN pg_catalog.pg_roles role_grantor ON role_grantor.oid = am.grantor
         WHERE role_member.rolname = 'postgres'
           AND role_parent.rolname IN ('sec_auth_owner', 'sec_data_owner')
+          AND role_grantor.rolname != 'supabase_admin'
     ) THEN
         RAISE EXCEPTION 'Security check failed: postgres still holds temporary owner role membership';
     END IF;

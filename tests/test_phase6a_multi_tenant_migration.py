@@ -166,9 +166,13 @@ def test_pg_migration_table_privileges_rls_and_cleanup_order():
         assert f"CREATE POLICY {new_policy}" in sql
 
     # Temporary privileges revoked strictly before COMMIT
-    grant_idx = sql.index("GRANT sec_auth_owner, sec_data_owner TO postgres")
+    grant_idx = sql.index(
+        "GRANT sec_auth_owner, sec_data_owner TO postgres WITH INHERIT TRUE, SET TRUE GRANTED BY CURRENT_USER;"
+    )
     revoke_schema_idx = sql.index("REVOKE CREATE ON SCHEMA public FROM sec_auth_owner, sec_data_owner, postgres;")
-    revoke_roles_idx = sql.index("REVOKE sec_auth_owner, sec_data_owner FROM postgres;")
+    revoke_roles_idx = sql.index(
+        "REVOKE sec_auth_owner, sec_data_owner FROM postgres GRANTED BY CURRENT_USER;"
+    )
     commit_idx = sql.rindex("COMMIT;")
     assert grant_idx < revoke_schema_idx < revoke_roles_idx < commit_idx
 
@@ -713,3 +717,124 @@ def test_sqlite_legacy_function_callers_remain_backwards_compatible(tmp_path: Pa
 
     is_blk, details = is_ip_blacklisted("198.51.100.5", requesting_user_id=uid, db_path=db_path)
     assert is_blk and details is not None
+
+
+def _extract_pg_membership_check_query(sql: str) -> str:
+    """Extract the post-migration pg_auth_members assertion query from the SQL script."""
+    membership_check = re.search(
+        r"IF\s+EXISTS\s*\(\s*(SELECT\s+1\s+FROM\s+pg_catalog\.pg_auth_members\s+am\b.*?)\)\s*THEN\s*"
+        r"RAISE\s+EXCEPTION\s+'Security check failed: postgres still holds temporary owner role membership';",
+        sql,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    assert membership_check is not None, "Final pg_auth_members check block missing"
+    return membership_check.group(1)
+
+
+def test_pg_migration_preserves_supabase_admin_memberships_and_revokes_only_current_user():
+    """Migration must grant/revoke only CURRENT_USER temporary memberships and preserve supabase_admin rows."""
+    sql = _read_phase6_sql()
+
+    assert (
+        "GRANT sec_auth_owner, sec_data_owner TO postgres "
+        "WITH INHERIT TRUE, SET TRUE GRANTED BY CURRENT_USER;"
+    ) in sql
+    assert "REVOKE sec_auth_owner, sec_data_owner FROM postgres GRANTED BY CURRENT_USER;" in sql
+
+    # Never revoke or alter pre-existing supabase_admin grants
+    assert not re.search(r"REVOKE\b[^;]*GRANTED\s+BY\s+supabase_admin\b", sql, flags=re.IGNORECASE)
+    assert not re.search(r"(?:REVOKE|DROP|ALTER)\s+.*\bsupabase_admin\b", sql, flags=re.IGNORECASE)
+
+    # Final assertion must join role_grantor and allow supabase_admin while rejecting non-supabase_admin
+    check_query = _extract_pg_membership_check_query(sql)
+    assert "JOIN pg_catalog.pg_roles role_grantor ON role_grantor.oid = am.grantor" in check_query
+    assert "role_grantor.rolname != 'supabase_admin'" in check_query
+
+
+def test_pg_migration_membership_assertion_query_allows_supabase_admin_and_rejects_temporary_grants():
+    """Simulate pg_catalog.pg_auth_members rows to verify the exact Check 8 SQL predicate."""
+    check_query = _extract_pg_membership_check_query(_read_phase6_sql())
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("ATTACH DATABASE ':memory:' AS pg_catalog;")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_roles (oid INTEGER PRIMARY KEY, rolname TEXT NOT NULL UNIQUE);"
+        )
+        conn.execute(
+            """
+            CREATE TABLE pg_catalog.pg_auth_members (
+                oid INTEGER PRIMARY KEY AUTOINCREMENT,
+                roleid INTEGER NOT NULL,
+                member INTEGER NOT NULL,
+                grantor INTEGER NOT NULL,
+                admin_option INTEGER NOT NULL DEFAULT 0,
+                inherit_option INTEGER NOT NULL DEFAULT 1,
+                set_option INTEGER NOT NULL DEFAULT 1,
+                UNIQUE (roleid, member, grantor)
+            );
+            """
+        )
+        roles = {
+            "supabase_admin": 10,
+            "postgres": 20,
+            "sec_auth_owner": 30,
+            "sec_data_owner": 40,
+        }
+        conn.executemany(
+            "INSERT INTO pg_catalog.pg_roles (oid, rolname) VALUES (?, ?);",
+            [(oid, name) for name, oid in roles.items()],
+        )
+
+        # Pre-existing Supabase administrative grants from supabase_admin (admin_option = true)
+        conn.executemany(
+            """
+            INSERT INTO pg_catalog.pg_auth_members
+                (roleid, member, grantor, admin_option, inherit_option, set_option)
+            VALUES (?, ?, ?, 1, 0, 0);
+            """,
+            [
+                (roles["sec_auth_owner"], roles["postgres"], roles["supabase_admin"]),
+                (roles["sec_data_owner"], roles["postgres"], roles["supabase_admin"]),
+            ],
+        )
+
+        # Case 1: Only pre-existing supabase_admin grants exist -> assertion must PASS (0 matches)
+        assert conn.execute(check_query).fetchall() == []
+
+        # Case 2: Simulate Section 2 GRANT ... WITH INHERIT TRUE, SET TRUE GRANTED BY CURRENT_USER (postgres)
+        conn.executemany(
+            """
+            INSERT INTO pg_catalog.pg_auth_members
+                (roleid, member, grantor, admin_option, inherit_option, set_option)
+            VALUES (?, ?, ?, 0, 1, 1);
+            """,
+            [
+                (roles["sec_auth_owner"], roles["postgres"], roles["postgres"]),
+                (roles["sec_data_owner"], roles["postgres"], roles["postgres"]),
+            ],
+        )
+        # While temporary grants remain unrevoked -> assertion MUST FAIL (matches temporary rows)
+        assert len(conn.execute(check_query).fetchall()) == 2
+
+        # Case 3: Simulate Section 8 REVOKE ... FROM postgres GRANTED BY CURRENT_USER
+        conn.execute(
+            """
+            DELETE FROM pg_catalog.pg_auth_members
+            WHERE member = ?
+              AND roleid IN (?, ?)
+              AND grantor = ?;
+            """,
+            (roles["postgres"], roles["sec_auth_owner"], roles["sec_data_owner"], roles["postgres"]),
+        )
+        # Assertion must PASS again, and both pre-existing supabase_admin rows remain untouched
+        assert conn.execute(check_query).fetchall() == []
+        remaining = conn.execute(
+            "SELECT roleid, member, grantor, admin_option FROM pg_catalog.pg_auth_members ORDER BY roleid;"
+        ).fetchall()
+        assert remaining == [
+            (roles["sec_auth_owner"], roles["postgres"], roles["supabase_admin"], 1),
+            (roles["sec_data_owner"], roles["postgres"], roles["supabase_admin"], 1),
+        ]
+    finally:
+        conn.close()
