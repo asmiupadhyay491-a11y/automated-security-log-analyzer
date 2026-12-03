@@ -8,6 +8,7 @@ Tests both:
 - PostgreSQL / Supabase Phase 6A RPC invocations and transaction-local GUCs via mocks.
 """
 
+import logging
 from pathlib import Path
 import sqlite3
 from unittest.mock import MagicMock, patch
@@ -685,3 +686,102 @@ def test_live_report_continues_after_owner_handover_and_analyst_delete_restricte
     )
     assert delete_report(own_rep_id, analyst_id, db_path=db_file, company_id=orig["company_id"]) is True
     assert delete_report(rep_id, new_owner_id, db_path=db_file, company_id=orig["company_id"]) is True
+
+
+def test_ingestion_logs_x_api_key_presence_and_length_on_401_without_secrets(tmp_path: Path, monkeypatch, caplog):
+    """401 ingestion failures must log X-API-Key presence & length safely without exposing keys or hashes."""
+    monkeypatch.setenv("ALLOW_LEGACY_INGESTION_KEY", "false")
+    db_file = tmp_path / "diag_ingest.db"
+    init_database(db_file)
+    app = create_auth_app(db_path=db_file)
+    app.config["TESTING"] = True
+    client = app.test_client()
+
+    with caplog.at_level(logging.WARNING):
+        # 1. Missing X-API-Key header on /api/blacklist/check
+        caplog.clear()
+        resp_missing = client.get("/api/blacklist/check?ip=198.51.100.10")
+        assert resp_missing.status_code == 401
+        assert "x_api_key_present=False" in caplog.text
+        assert "x_api_key_len=0" in caplog.text
+
+        # 2. Quoted/unrecognized key on /api/events/ingest
+        caplog.clear()
+        quoted_bad_key = '"slk_live_unrecognized_test_key_0123456789"'
+        resp_bad = client.post(
+            "/api/events/ingest",
+            json={"source_ip": "198.51.100.10", "username": "alice", "event_type": "LOGIN", "status": "FAILURE"},
+            headers={"X-API-Key": quoted_bad_key},
+        )
+        assert resp_bad.status_code == 401
+        assert "returned 0 matching rows" in caplog.text
+        assert "x_api_key_present=True" in caplog.text
+        assert f"x_api_key_len={len(quoted_bad_key)}" in caplog.text
+        assert "has_surrounding_quotes=True" in caplog.text
+        assert "slk_live_unrecognized" not in caplog.text
+        assert quoted_bad_key not in caplog.text
+        assert hash_api_key(quoted_bad_key) not in caplog.text
+
+
+def test_authenticate_website_api_key_distinguishes_zero_rows_from_rpc_exception(monkeypatch, caplog):
+    """Supabase auth diagnostics must distinguish clean 0-row lookup from sanitized DB/RPC errors."""
+    monkeypatch.setenv("DB_BACKEND", "supabase")
+    monkeypatch.setenv("ALLOW_LEGACY_INGESTION_KEY", "false")
+    secret_pw = "VerySecretPgPass123"
+    test_pg_url = f"postgresql://sec_app_user:{secret_pw}@db.example.supabase.co:6543/postgres?sslmode=require"
+    monkeypatch.setenv("DATABASE_URL", test_pg_url)
+
+    candidate_key = "slk_live_diag_candidate_key_token_1234567890"
+    candidate_hash = hash_api_key(candidate_key)
+
+    mock_cur = MagicMock()
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+
+    with caplog.at_level(logging.WARNING):
+        # 1. Clean zero-row RPC result -> logs warning, returns None, does not log RPC error
+        caplog.clear()
+        mock_cur.fetchone.return_value = None
+        with patch("psycopg2.connect", return_value=mock_conn):
+            res = authenticate_website_api_key(candidate_key, connection_url=test_pg_url)
+        assert res is None
+        assert "returned 0 matching rows (backend=supabase" in caplog.text
+        assert f"key_len={len(candidate_key)}" in caplog.text
+        assert "starts_with_slk_live=True" in caplog.text
+        assert "RPC/database error" not in caplog.text
+        assert candidate_key not in caplog.text
+        assert candidate_key[:16] not in caplog.text
+        assert candidate_hash not in caplog.text
+        assert secret_pw not in caplog.text
+
+        # 2. RPC/database exception -> logs sanitized error, re-raises (resulting in 500 rather than 401)
+        caplog.clear()
+        mock_cur.execute.side_effect = RuntimeError(
+            f"connection failed to postgresql://sec_app_user:{secret_pw}@db.example.supabase.co:6543/postgres"
+        )
+        with patch("psycopg2.connect", return_value=mock_conn):
+            with pytest.raises(RuntimeError):
+                authenticate_website_api_key(candidate_key, connection_url=test_pg_url)
+        assert "RPC/database error (backend=supabase" in caplog.text
+        assert "sec_app_user:********@" in caplog.text
+        assert "returned 0 matching rows" not in caplog.text
+        assert secret_pw not in caplog.text
+        assert candidate_key not in caplog.text
+        assert candidate_hash not in caplog.text
+
+        # 3. Verify ingestion API returns 500 (not 401) when Supabase RPC raises
+        caplog.clear()
+        mock_cur.execute.side_effect = None
+        mock_cur.fetchone.return_value = None
+        with patch("psycopg2.connect", return_value=mock_conn):
+            app = create_auth_app(db_path=None)
+        mock_cur.execute.side_effect = RuntimeError(
+            f"RPC timeout postgresql://sec_app_user:{secret_pw}@db.example.supabase.co:6543/postgres"
+        )
+        client = app.test_client()
+        with patch("psycopg2.connect", return_value=mock_conn):
+            err_resp = client.get("/api/blacklist/check?ip=198.51.100.10", headers={"X-API-Key": candidate_key})
+        assert err_resp.status_code == 500
+        assert err_resp.get_json()["error"] == "auth_error"
+        assert secret_pw not in err_resp.text
+        assert secret_pw not in caplog.text

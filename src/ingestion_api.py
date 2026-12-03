@@ -25,6 +25,7 @@ from flask import Blueprint, jsonify, request
 from dotenv import load_dotenv
 
 from src.database import (
+    get_backend,
     is_ip_blacklisted,
     record_auth_event,
     sanitize_db_error,
@@ -32,6 +33,7 @@ from src.database import (
 from src.detector import LiveFailureDetector
 from src.tenants import (
     authenticate_website_api_key,
+    describe_api_key_metadata,
     resolve_demo_website_context,
 )
 
@@ -80,8 +82,18 @@ def authenticate_ingestion_request(db_path: Optional[Path | str] = None) -> Opti
        (ALLOW_LEGACY_INGESTION_KEY != 'false'), verify ANALYZER_INGESTION_KEY via timing-safe
        compare_digest and resolve the seeded Demo Portal website from DB.
     """
+    raw_x_api_key = request.headers.get("X-API-Key")
+    x_api_key_present = raw_x_api_key is not None and bool(raw_x_api_key.strip())
+    x_api_key_len = len(raw_x_api_key.strip()) if raw_x_api_key is not None else 0
+
     provided_key = _extract_provided_api_key()
     if not provided_key:
+        logger.warning(
+            "[Ingestion API] Authentication failed (401) on %s: x_api_key_present=%s, x_api_key_len=%d, extracted_key_len=0",
+            request.path,
+            x_api_key_present,
+            x_api_key_len,
+        )
         return None
 
     tenant = authenticate_website_api_key(provided_key, db_path=db_path)
@@ -93,6 +105,19 @@ def authenticate_ingestion_request(db_path: Optional[Path | str] = None) -> Opti
     if allow_legacy and expected_legacy_key and secrets.compare_digest(provided_key, expected_legacy_key):
         return resolve_demo_website_context(db_path=db_path)
 
+    key_meta = describe_api_key_metadata(provided_key)
+    logger.warning(
+        "[Ingestion API] Authentication failed (401) on %s: x_api_key_present=%s, x_api_key_len=%d, "
+        "extracted_key_len=%d, starts_with_slk_live=%s, has_surrounding_quotes=%s, allow_legacy=%s, backend=%s",
+        request.path,
+        x_api_key_present,
+        x_api_key_len,
+        key_meta["key_len"],
+        key_meta["starts_with_slk_live"],
+        key_meta["has_surrounding_quotes"],
+        allow_legacy,
+        get_backend(db_path),
+    )
     return None
 
 

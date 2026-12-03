@@ -12,6 +12,7 @@ Verifies:
 8. Auth Gateway HTML `/register-company` flow.
 """
 
+import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 import pandas as pd
@@ -27,6 +28,7 @@ from src.database import add_blocked_ip, create_user, init_database, save_analys
 from src.demo_website import create_demo_app, init_demo_database  # noqa: E402
 from src.tenants import (  # noqa: E402
     add_company_member,
+    hash_api_key,
     issue_website_api_key,
     list_company_members,
     list_company_websites,
@@ -452,3 +454,54 @@ def test_auth_gateway_register_company_html_page(tmp_path: Path):
     assert post_resp.status_code == 302
     assert post_resp.headers["Location"] == "http://localhost:8501"
     assert "session_token=" in post_resp.headers.get("Set-Cookie", "")
+
+
+def test_demo_website_startup_diagnostic_logs_safe_metadata_without_secrets(tmp_path: Path, monkeypatch, caplog):
+    """Demo website startup logs selected key mode & safe structural metadata without leaking secrets or hashes."""
+    demo_db = tmp_path / "demo_diag_logs.db"
+    init_demo_database(demo_db)
+
+    clean_key = "slk_live_demo_startup_diagnostic_key_token_123456"
+    quoted_key = f'"{clean_key}"'
+    legacy_key = "legacy_shared_diag_secret_key_value"
+
+    with caplog.at_level(logging.WARNING):
+        # 1. Valid unquoted DEMO_WEBSITE_API_KEY selected
+        caplog.clear()
+        monkeypatch.setenv("DEMO_WEBSITE_API_KEY", clean_key)
+        monkeypatch.setenv("ANALYZER_INGESTION_KEY", legacy_key)
+        app_valid = create_demo_app(db_path=demo_db, api_url="http://localhost:5000")
+        assert app_valid.config["API_KEY_MODE"] == "website_api_key"
+        assert "mode=website_api_key" in caplog.text
+        assert f"key_len={len(clean_key)}" in caplog.text
+        assert "starts_with_slk_live=True" in caplog.text
+        assert "has_surrounding_quotes=False" in caplog.text
+        assert clean_key not in caplog.text
+        assert clean_key[:16] not in caplog.text
+        assert hash_api_key(clean_key) not in caplog.text
+        assert legacy_key not in caplog.text
+
+        # 2. Quoted DEMO_WEBSITE_API_KEY detected cleanly via has_surrounding_quotes=True
+        caplog.clear()
+        monkeypatch.setenv("DEMO_WEBSITE_API_KEY", quoted_key)
+        create_demo_app(db_path=demo_db, api_url="http://localhost:5000")
+        assert "mode=website_api_key" in caplog.text
+        assert f"key_len={len(quoted_key)}" in caplog.text
+        assert "starts_with_slk_live=False" in caplog.text
+        assert "has_surrounding_quotes=True" in caplog.text
+        assert clean_key not in caplog.text
+        assert clean_key[:16] not in caplog.text
+        assert hash_api_key(quoted_key) not in caplog.text
+
+        # 3. Fallback to legacy ANALYZER_INGESTION_KEY logged clearly at startup
+        caplog.clear()
+        monkeypatch.delenv("DEMO_WEBSITE_API_KEY", raising=False)
+        monkeypatch.setenv("ANALYZER_INGESTION_KEY", legacy_key)
+        app_legacy = create_demo_app(db_path=demo_db, api_url="http://localhost:5000")
+        assert app_legacy.config["API_KEY_MODE"] == "legacy_ingestion_key"
+        assert "mode=legacy_ingestion_key" in caplog.text
+        assert f"key_len={len(legacy_key)}" in caplog.text
+        assert "starts_with_slk_live=False" in caplog.text
+        assert "has_surrounding_quotes=False" in caplog.text
+        assert legacy_key not in caplog.text
+        assert hash_api_key(legacy_key) not in caplog.text

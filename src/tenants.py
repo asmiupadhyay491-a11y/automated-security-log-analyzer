@@ -13,6 +13,7 @@ Phase 6A PostgreSQL migration schema and SQLite schema:
 """
 
 import hashlib
+import logging
 from pathlib import Path
 import re
 import secrets
@@ -30,6 +31,8 @@ from src.database import (
     get_utc_now_timestamp,
     sanitize_db_error,
 )
+
+logger = logging.getLogger(__name__)
 
 VALID_COMPANY_ROLES = ("owner", "admin", "analyst")
 VALID_WEBSITE_ENVIRONMENTS = ("production", "staging", "demo")
@@ -132,6 +135,25 @@ def validate_website_status(status: str) -> str:
     if clean not in VALID_WEBSITE_STATUSES:
         raise ValueError(f"Invalid website status '{status}'. Must be 'active' or 'disabled'.")
     return clean
+
+
+def describe_api_key_metadata(raw_key: Optional[str]) -> dict[str, Any]:
+    """Return non-secret structural metadata for safe API-key diagnostics."""
+    if not isinstance(raw_key, str):
+        return {
+            "key_len": 0,
+            "starts_with_slk_live": False,
+            "has_surrounding_quotes": False,
+        }
+    clean = raw_key.strip()
+    has_quotes = len(clean) >= 2 and (
+        (clean[0] == '"' and clean[-1] == '"') or (clean[0] == "'" and clean[-1] == "'")
+    )
+    return {
+        "key_len": len(clean),
+        "starts_with_slk_live": clean.startswith(API_KEY_PREFIX_TAG),
+        "has_surrounding_quotes": has_quotes,
+    }
 
 
 def hash_api_key(raw_key: str) -> str:
@@ -1296,6 +1318,27 @@ def list_website_api_keys(
         return rows
 
 
+def _log_api_key_zero_rows(backend: str, key_meta: dict[str, Any]) -> None:
+    """Log a clean zero-row API key lookup using non-secret structural metadata only."""
+    logger.warning(
+        "[Tenants] API key authentication returned 0 matching rows (backend=%s, key_len=%d, starts_with_slk_live=%s, has_surrounding_quotes=%s)",
+        backend,
+        key_meta["key_len"],
+        key_meta["starts_with_slk_live"],
+        key_meta["has_surrounding_quotes"],
+    )
+
+
+def _log_api_key_lookup_error(backend: str, exc: Exception) -> None:
+    """Log a sanitized database/RPC exception during API key authentication."""
+    logger.error(
+        "[Tenants] API key authentication RPC/database error (backend=%s, exc_type=%s): %s",
+        backend,
+        type(exc).__name__,
+        sanitize_db_error(exc),
+    )
+
+
 def authenticate_website_api_key(
     raw_key: Optional[str],
     db_path: Optional[Path | str] = None,
@@ -1308,71 +1351,91 @@ def authenticate_website_api_key(
     Returns resolved server-side tenant metadata on success, or None on failure.
     """
     if not raw_key or not isinstance(raw_key, str) or not raw_key.strip():
+        logger.warning("[Tenants] API key authentication skipped: empty key provided.")
         return None
 
     key_hash = hash_api_key(raw_key)
     now = get_utc_now_timestamp()
+    key_meta = describe_api_key_metadata(raw_key)
+    backend = get_backend(db_path)
 
-    if get_backend(db_path) == "supabase":
-        with get_pg_connection(connection_url=connection_url) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT company_id, company_name, company_status,
-                           website_id, website_name, website_domain, website_status,
-                           owner_user_id, api_key_id
-                    FROM public.api_authenticate_website_key(%s);
-                    """,
-                    (key_hash,),
-                )
-                row = cur.fetchone()
-                return dict(row) if row else None
+    if backend == "supabase":
+        try:
+            with get_pg_connection(connection_url=connection_url) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT company_id, company_name, company_status,
+                               website_id, website_name, website_domain, website_status,
+                               owner_user_id, api_key_id
+                        FROM public.api_authenticate_website_key(%s);
+                        """,
+                        (key_hash,),
+                    )
+                    row = cur.fetchone()
+        except Exception as exc:
+            _log_api_key_lookup_error(backend, exc)
+            raise
+
+        if not row:
+            _log_api_key_zero_rows(backend, key_meta)
+            return None
+        return dict(row)
 
     target_path = db_path or DEFAULT_DB_PATH
     if not Path(target_path).exists():
+        logger.warning(
+            "[Tenants] API key authentication returned 0 matching rows (backend=%s, reason=db_missing)",
+            backend,
+        )
         return None
 
-    with get_db_connection(target_path) as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT
-                c.id AS company_id,
-                c.name AS company_name,
-                c.status AS company_status,
-                w.id AS website_id,
-                w.name AS website_name,
-                w.domain AS website_domain,
-                w.status AS website_status,
-                (
-                    SELECT cm.user_id
-                    FROM company_memberships cm
-                    WHERE cm.company_id = c.id
-                    ORDER BY CASE cm.role WHEN 'owner' THEN 1 WHEN 'admin' THEN 2 ELSE 3 END, cm.id ASC
-                    LIMIT 1
-                ) AS owner_user_id,
-                k.id AS api_key_id
-            FROM website_api_keys k
-            JOIN websites w ON w.id = k.website_id AND w.company_id = k.company_id
-            JOIN companies c ON c.id = k.company_id
-            WHERE k.key_hash = ?
-              AND k.is_active = 1
-              AND k.revoked_at IS NULL
-              AND w.status = 'active'
-              AND c.status = 'active'
-            LIMIT 1;
-            """,
-            (key_hash,),
-        )
-        row = cursor.fetchone()
-        if not row:
-            return None
+    try:
+        with get_db_connection(target_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT
+                    c.id AS company_id,
+                    c.name AS company_name,
+                    c.status AS company_status,
+                    w.id AS website_id,
+                    w.name AS website_name,
+                    w.domain AS website_domain,
+                    w.status AS website_status,
+                    (
+                        SELECT cm.user_id
+                        FROM company_memberships cm
+                        WHERE cm.company_id = c.id
+                        ORDER BY CASE cm.role WHEN 'owner' THEN 1 WHEN 'admin' THEN 2 ELSE 3 END, cm.id ASC
+                        LIMIT 1
+                    ) AS owner_user_id,
+                    k.id AS api_key_id
+                FROM website_api_keys k
+                JOIN websites w ON w.id = k.website_id AND w.company_id = k.company_id
+                JOIN companies c ON c.id = k.company_id
+                WHERE k.key_hash = ?
+                  AND k.is_active = 1
+                  AND k.revoked_at IS NULL
+                  AND w.status = 'active'
+                  AND c.status = 'active'
+                LIMIT 1;
+                """,
+                (key_hash,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                _log_api_key_zero_rows(backend, key_meta)
+                return None
 
-        cursor.execute(
-            "UPDATE website_api_keys SET last_used_at = ? WHERE id = ?;",
-            (now, int(row["api_key_id"])),
-        )
-        return dict(row)
+            cursor.execute(
+                "UPDATE website_api_keys SET last_used_at = ? WHERE id = ?;",
+                (now, int(row["api_key_id"])),
+            )
+            return dict(row)
+    except Exception as exc:
+        _log_api_key_lookup_error(backend, exc)
+        raise
 
 
 def resolve_demo_website_context(

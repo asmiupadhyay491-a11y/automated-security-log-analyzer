@@ -19,7 +19,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import time
-from typing import Optional
+from typing import Any, Optional
 from flask import Flask, jsonify, make_response, redirect, render_template_string, request
 from itsdangerous import BadSignature, SignatureExpired, TimestampSigner
 import requests
@@ -41,6 +41,25 @@ DEFAULT_API_KEY = (
 )
 DEFAULT_API_CONNECT_TIMEOUT = 5.0
 DEFAULT_API_READ_TIMEOUT = 45.0
+
+
+def _describe_demo_key_metadata(raw_key: Optional[str]) -> dict[str, Any]:
+    """Return non-secret structural metadata about the resolved demo API key."""
+    if not isinstance(raw_key, str):
+        return {
+            "key_len": 0,
+            "starts_with_slk_live": False,
+            "has_surrounding_quotes": False,
+        }
+    clean = raw_key.strip()
+    has_quotes = len(clean) >= 2 and (
+        (clean[0] == '"' and clean[-1] == '"') or (clean[0] == "'" and clean[-1] == "'")
+    )
+    return {
+        "key_len": len(clean),
+        "starts_with_slk_live": clean.startswith("slk_live_"),
+        "has_surrounding_quotes": has_quotes,
+    }
 
 
 def _resolve_demo_api_key(explicit_api_key: Optional[str] = None) -> tuple[str, str]:
@@ -398,7 +417,17 @@ def create_demo_app(
     resolved_api_key, auth_mode = _resolve_demo_api_key(api_key)
     app.config["API_KEY"] = resolved_api_key
     app.config["API_KEY_MODE"] = auth_mode
-    logger.info("[DEMO] Analyzer API credential mode configured: %s", auth_mode)
+    key_meta = _describe_demo_key_metadata(resolved_api_key)
+    logger.warning(
+        "[DEMO] Startup API auth selection: mode=%s, demo_website_api_key_set=%s, "
+        "analyzer_ingestion_key_set=%s, key_len=%d, starts_with_slk_live=%s, has_surrounding_quotes=%s",
+        auth_mode,
+        bool(os.getenv("DEMO_WEBSITE_API_KEY", "").strip()),
+        bool(os.getenv("ANALYZER_INGESTION_KEY", "").strip()),
+        key_meta["key_len"],
+        key_meta["starts_with_slk_live"],
+        key_meta["has_surrounding_quotes"],
+    )
 
     def _get_authenticated_demo_user() -> Optional[str]:
         raw_cookie = request.cookies.get("demo_user")
